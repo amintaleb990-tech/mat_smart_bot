@@ -189,20 +189,12 @@ def main():
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(CommandHandler("referrals", referrals))
     app.add_handler(CommandHandler("admin", admin))
+
     app.add_handler(
         ChatMemberHandler(track_join, ChatMemberHandler.CHAT_MEMBER)
     )
 
-    base_url = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
-    port = int(os.environ.get("PORT", 10000))
-
-    app.run_webhook(
-        listen="0.0.0.0",
-        port=port,
-        url_path="telegram",
-        webhook_url=f"{base_url}/telegram",
-        allowed_updates=Update.ALL_TYPES,
-    )
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
