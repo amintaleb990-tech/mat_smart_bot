@@ -1,5 +1,7 @@
 
 import os
+import sys
+import asyncio
 import sqlite3
 import logging
 
@@ -7,6 +9,12 @@ from telegram import (
     Update,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+)
+from telegram.error import (
+    BadRequest,
+    Forbidden,
+    RetryAfter,
+    TelegramError,
 )
 from telegram.ext import (
     Application,
@@ -18,10 +26,15 @@ from telegram.ext import (
 
 # ---------------- CONFIG ----------------
 
-TOKEN = os.environ["BOT_TOKEN"]
+TOKEN = os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
+
+if not TOKEN:
+    raise RuntimeError("BOT_TOKEN is not configured")
+
 ADMIN_ID = int(os.environ["ADMIN_ID"])
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@smart_irani1405")
 SUPPORT_USERNAME = "p_mat_smartworld"
+DB_PATH = "referrals.db"
 
 # ---------------- LOGGING ----------------
 
@@ -34,7 +47,8 @@ logger = logging.getLogger(__name__)
 
 # ---------------- DATABASE ----------------
 
-db = sqlite3.connect("referrals.db", check_same_thread=False)
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db.execute("PRAGMA journal_mode=WAL")
 
 db.execute("""
 CREATE TABLE IF NOT EXISTS members (
@@ -47,12 +61,24 @@ CREATE TABLE IF NOT EXISTS members (
 
 db.execute("""
 CREATE TABLE IF NOT EXISTS links (
-    user_id INTEGER,
+    user_id INTEGER UNIQUE,
     invite_link TEXT UNIQUE
 )
 """)
 
 db.commit()
+
+
+def register_member(user):
+    """Register a user who starts the bot."""
+    db.execute("""
+        INSERT INTO members (user_id, username, first_name)
+        VALUES (?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            username = excluded.username,
+            first_name = excluded.first_name
+    """, (user.id, user.username, user.first_name))
+    db.commit()
 
 
 # ---------------- MAIN MENU ----------------
@@ -89,6 +115,8 @@ def main_menu():
 # ---------------- WELCOME ----------------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    register_member(user)
 
     welcome_text = (
         "🚀 به MAT SMART WORLD خوش آمدید!\n\n"
@@ -108,30 +136,48 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-# ---------------- CREATE INVITE LINK ----------------
+# ---------------- CREATE / GET INVITE LINK ----------------
 
 async def send_invite_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
     user = update.effective_user
 
     try:
-        invite = await context.bot.create_chat_invite_link(
-            chat_id=CHANNEL_ID,
-            name=f"ref-{user.id}"
-        )
+        # First, look for the user's existing link.
+        row = db.execute(
+            "SELECT invite_link FROM links WHERE user_id = ?",
+            (user.id,)
+        ).fetchone()
 
-        link = invite.invite_link
+        if row:
+            link_url = row[0]
 
-        db.execute(
-            "INSERT INTO links (user_id, invite_link) VALUES (?, ?)",
-            (user.id, link)
-        )
-        db.commit()
+        else:
+            # Create a new link only if the user has none.
+            invite = await context.bot.create_chat_invite_link(
+                chat_id=CHANNEL_ID,
+                name=f"ref-{user.id}"
+            )
+
+            link_url = invite.invite_link
+
+            # Update an existing record if present; otherwise insert.
+            cursor = db.execute(
+                "UPDATE links SET invite_link = ? WHERE user_id = ?",
+                (link_url, user.id)
+            )
+
+            if cursor.rowcount == 0:
+                db.execute(
+                    "INSERT INTO links (user_id, invite_link) VALUES (?, ?)",
+                    (user.id, link_url)
+                )
+
+            db.commit()
 
         text = (
-            "🎉 لینک دعوت اختصاصی شما آماده شد!\n\n"
+            "🎉 لینک دعوت اختصاصی شما آماده است!\n\n"
             "🔗 لینک دعوت:\n"
-            f"{link}\n\n"
+            f"{link_url}\n\n"
             "📢 این لینک را برای دوستانتان ارسال کنید.\n"
             "با عضویت آن‌ها از طریق لینک شما، دعوتشان در سیستم ثبت می‌شود. 🌟"
         )
@@ -142,12 +188,11 @@ async def send_invite_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(text)
 
     except Exception:
-        logger.exception("Could not create invite link")
+        logger.exception("Could not create or retrieve invite link")
 
         text = (
-            "❌ ساخت لینک دعوت انجام نشد.\n\n"
-            "لطفاً مطمئن شوید ربات در کانال ادمین است "
-            "و اجازه ساخت لینک دعوت دارد."
+            "❌ دریافت لینک دعوت انجام نشد.\n\n"
+            "لطفاً کمی بعد دوباره تلاش کنید."
         )
 
         if update.callback_query:
@@ -157,13 +202,13 @@ async def send_invite_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    register_member(update.effective_user)
     await send_invite_link(update, context)
 
 
 # ---------------- USER STATS ----------------
 
 async def send_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
     user = update.effective_user
 
     total = db.execute(
@@ -184,13 +229,13 @@ async def send_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    register_member(update.effective_user)
     await send_stats(update, context)
 
 
 # ---------------- USER REFERRALS ----------------
 
 async def send_referrals(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
     user = update.effective_user
 
     rows = db.execute(
@@ -215,7 +260,6 @@ async def send_referrals(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "هنوز کسی با لینک اختصاصی شما عضو نشده است.\n\n"
             "🚀 لینک دعوت خود را دریافت کنید و دوستانتان را دعوت کنید!"
         )
-
     else:
         text = "👥📋 لیست دعوت‌شدگان من\n\n"
 
@@ -231,7 +275,7 @@ async def send_referrals(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text += f"\n📊 تعداد کل دعوت‌های موفق: {total} نفر"
 
         if total > len(rows):
-            text += "\n\nبرای جلوگیری از طولانی شدن پیام، فقط ۳۰ نفر اول نمایش داده شده‌اند."
+            text += "\n\nفقط ۳۰ نفر اول نمایش داده شده‌اند."
 
     if update.callback_query:
         await update.callback_query.message.reply_text(text)
@@ -240,18 +284,20 @@ async def send_referrals(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def referrals(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    register_member(update.effective_user)
     await send_referrals(update, context)
 
 
 # ---------------- BUTTON HANDLER ----------------
 
-async def button_handler(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+
+    # An old callback may have expired. Do not let it crash the bot.
+    try:
+        await query.answer()
+    except BadRequest:
+        logger.warning("Expired or invalid callback query")
 
     if query.data == "get_link":
         await send_invite_link(update, context)
@@ -266,10 +312,7 @@ async def button_handler(
 # ---------------- ADMIN PANEL ----------------
 
 async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    user = update.effective_user
-
-    if user.id != ADMIN_ID:
+    if update.effective_user.id != ADMIN_ID:
         await update.message.reply_text(
             "⛔ شما اجازه دسترسی به پنل مدیریت را ندارید."
         )
@@ -289,29 +332,116 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     text = (
         "👑 پنل مدیریت MAT SMART WORLD\n\n"
-        f"👥 کل اعضای ثبت‌شده: {total_members}\n"
-        f"🔗 تعداد لینک‌های ساخته‌شده: {total_links}\n"
-        f"🎯 تعداد عضویت‌های دعوتی ثبت‌شده: {total_referrals}\n"
+        f"👥 کل کاربران ثبت‌شده: {total_members}\n"
+        f"🔗 تعداد لینک‌های اختصاصی: {total_links}\n"
+        f"🎯 تعداد دعوت‌های موفق: {total_referrals}\n"
     )
 
     await update.message.reply_text(text)
 
 
+# ---------------- BROADCAST ----------------
+
+async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text(
+            "⛔ فقط مدیر ربات اجازه ارسال پیام همگانی دارد."
+        )
+        return
+
+    message = update.message.text.partition(" ")[2].strip()
+
+    if not message:
+        await update.message.reply_text(
+            "📢 متن پیام را بعد از دستور بنویس.\n\n"
+            "مثال:\n"
+            "/broadcast سلام به اعضای MAT SMART WORLD 🚀"
+        )
+        return
+
+    rows = db.execute(
+        "SELECT user_id FROM members"
+    ).fetchall()
+
+    if not rows:
+        await update.message.reply_text("هنوز کاربری در دیتابیس ثبت نشده است.")
+        return
+
+    await update.message.reply_text(
+        f"📨 ارسال پیام به {len(rows)} کاربر شروع شد..."
+    )
+
+    success = 0
+    failed = 0
+
+    for row in rows:
+        target_id = row[0]
+
+        try:
+            await context.bot.send_message(
+                chat_id=target_id,
+                text=message
+            )
+            success += 1
+
+        except RetryAfter as error:
+            await asyncio.sleep(error.retry_after + 1)
+
+            try:
+                await context.bot.send_message(
+                    chat_id=target_id,
+                    text=message
+                )
+                success += 1
+            except TelegramError:
+                failed += 1
+
+        except (Forbidden, BadRequest):
+            failed += 1
+
+        except TelegramError:
+            logger.exception("Broadcast failed for user %s", target_id)
+            failed += 1
+
+        await asyncio.sleep(0.05)
+
+    await update.message.reply_text(
+        "📢 ارسال همگانی پایان یافت!\n\n"
+        f"✅ ارسال موفق: {success}\n"
+        f"❌ ارسال ناموفق: {failed}"
+    )
+
+
+# ---------------- RESTART ----------------
+
+async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text(
+            "⛔ فقط مدیر ربات اجازه راه‌اندازی مجدد را دارد."
+        )
+        return
+
+    await update.message.reply_text(
+        "🔄 ربات MAT SMART WORLD در حال راه‌اندازی مجدد است..."
+    )
+
+    await asyncio.sleep(1)
+
+    # Replace the current Python process with a fresh process.
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
 # ---------------- TRACK CHANNEL JOINS ----------------
 
-async def track_join(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-
+async def track_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
     event = update.chat_member
 
     if not event:
         return
 
-    # Check configured channel
+    # Check configured channel.
     if CHANNEL_ID.startswith("@"):
-        if event.chat.username != CHANNEL_ID[1:]:
+        if (event.chat.username or "").lower() != CHANNEL_ID[1:].lower():
             return
     else:
         try:
@@ -339,20 +469,28 @@ async def track_join(
     user = new.user
     inviter_id = None
 
+    # Identify the inviter from the invite link.
     if event.invite_link:
         row = db.execute(
             "SELECT user_id FROM links WHERE invite_link = ?",
             (event.invite_link.invite_link,)
         ).fetchone()
 
-        if row:
+        if row and row[0] != user.id:
             inviter_id = row[0]
 
     try:
         db.execute("""
-            INSERT OR IGNORE INTO members
-            (user_id, username, first_name, inviter_id)
+            INSERT INTO members
+                (user_id, username, first_name, inviter_id)
             VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                first_name = excluded.first_name,
+                inviter_id = COALESCE(
+                    members.inviter_id,
+                    excluded.inviter_id
+                )
         """, (
             user.id,
             user.username,
@@ -366,10 +504,18 @@ async def track_join(
         logger.exception("Could not save new member")
 
 
+# ---------------- ERROR HANDLER ----------------
+
+async def error_handler(update, context):
+    logger.error(
+        "An error occurred while processing an update",
+        exc_info=context.error
+    )
+
+
 # ---------------- MAIN ----------------
 
 def main():
-
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
@@ -377,6 +523,9 @@ def main():
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(CommandHandler("referrals", referrals))
     app.add_handler(CommandHandler("admin", admin))
+
+    app.add_handler(CommandHandler("broadcast", broadcast_command))
+    app.add_handler(CommandHandler("restart", restart_command))
 
     app.add_handler(
         CallbackQueryHandler(button_handler)
@@ -388,6 +537,8 @@ def main():
             ChatMemberHandler.CHAT_MEMBER
         )
     )
+
+    app.add_error_handler(error_handler)
 
     logger.info("MAT SMART WORLD bot is starting...")
 
