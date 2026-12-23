@@ -1,3 +1,4 @@
+
 import os
 import sqlite3
 from telegram import Update
@@ -13,6 +14,7 @@ ADMIN_ID = int(os.environ["ADMIN_ID"])
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@smart_irani1405")
 
 db = sqlite3.connect("referrals.db", check_same_thread=False)
+
 db.execute("""
 CREATE TABLE IF NOT EXISTS members (
     user_id INTEGER PRIMARY KEY,
@@ -22,6 +24,7 @@ CREATE TABLE IF NOT EXISTS members (
     joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 )
 """)
+
 db.execute("""
 CREATE TABLE IF NOT EXISTS links (
     user_id INTEGER PRIMARY KEY,
@@ -32,12 +35,11 @@ db.commit()
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
     await update.message.reply_text(
-        f"سلام {user.first_name}!\n\n"
-        "به MAT SMART BOT خوش آمدی.\n"
-        "برای دریافت لینک اختصاصی دعوت، /link را بزن.\n"
-        "برای آمار دعوت‌ها، /stats را بزن."
+        "سلام! به MAT SMART BOT خوش آمدی.\n\n"
+        "برای لینک دعوت اختصاصی: /link\n"
+        "برای آمار دعوت‌ها: /stats\n"
+        "برای دیدن دعوت‌شده‌ها: /referrals"
     )
 
 
@@ -45,7 +47,7 @@ async def link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
 
     row = db.execute(
-        "SELECT invite_link FROM links WHERE user_id=?",
+        "SELECT invite_link FROM links WHERE user_id = ?",
         (user.id,)
     ).fetchone()
 
@@ -58,19 +60,21 @@ async def link(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 name=f"ref-{user.id}"
             )
             invite = result.invite_link
+
             db.execute(
                 "INSERT INTO links VALUES (?, ?)",
                 (user.id, invite)
             )
             db.commit()
+
         except Exception:
             await update.message.reply_text(
-                "ساخت لینک ناموفق بود. لطفاً بعداً دوباره تلاش کن."
+                "ساخت لینک ناموفق بود. دسترسی ادمین ربات به کانال را بررسی کنید."
             )
             return
 
     await update.message.reply_text(
-        f"لینک اختصاصی دعوت تو:\n{invite}"
+        f"لینک اختصاصی دعوت شما:\n{invite}"
     )
 
 
@@ -78,12 +82,12 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
 
     count = db.execute(
-        "SELECT COUNT(*) FROM members WHERE inviter_id=?",
+        "SELECT COUNT(*) FROM members WHERE inviter_id = ?",
         (user_id,)
     ).fetchone()[0]
 
     await update.message.reply_text(
-        f"تعداد اعضایی که با لینک تو آمده‌اند: {count}"
+        f"تعداد دعوت‌های ثبت‌شده شما: {count}"
     )
 
 
@@ -91,17 +95,19 @@ async def referrals(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
 
     rows = db.execute(
-        "SELECT first_name, username FROM members WHERE inviter_id=?",
+        "SELECT first_name, username FROM members WHERE inviter_id = ?",
         (user_id,)
     ).fetchall()
 
     if not rows:
-        await update.message.reply_text("هنوز کسی با لینک تو عضو نشده.")
+        await update.message.reply_text("هنوز دعوتی برای شما ثبت نشده.")
         return
 
-    result = "افرادی که دعوت کرده‌ای:\n"
+    result = "افرادی که با لینک شما آمده‌اند:\n"
     for name, username in rows:
-        result += f"\n{name} (@{username})" if username else f"\n{name}"
+        result += f"\n{name or 'بدون نام'}"
+        if username:
+            result += f" (@{username})"
 
     await update.message.reply_text(result)
 
@@ -111,6 +117,10 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("این دستور مخصوص مدیر است.")
         return
 
+    total = db.execute(
+        "SELECT COUNT(*) FROM members"
+    ).fetchone()[0]
+
     rows = db.execute("""
         SELECT inviter_id, COUNT(*)
         FROM members
@@ -118,10 +128,6 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
         GROUP BY inviter_id
         ORDER BY COUNT(*) DESC
     """).fetchall()
-
-    total = db.execute(
-        "SELECT COUNT(*) FROM members"
-    ).fetchone()[0]
 
     result = f"تعداد اعضای ثبت‌شده: {total}\n\nآمار دعوت‌ها:\n"
 
@@ -134,26 +140,32 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def track_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
     event = update.chat_member
 
-    if event.chat.id != (
-        await context.bot.get_chat(CHANNEL_ID)
-    ).id:
+    channel = await context.bot.get_chat(CHANNEL_ID)
+    if event.chat.id != channel.id:
         return
 
-    old_status = event.old_chat_member.status
-    new_status = event.new_chat_member.status
+    old = event.old_chat_member
+    new = event.new_chat_member
 
-    was_member = old_status in ("member", "administrator", "creator")
-    is_member = new_status in ("member", "administrator", "creator")
+    was_member = (
+        old.status in ("member", "administrator", "creator")
+        or (old.status == "restricted" and old.is_member)
+    )
+
+    is_member = (
+        new.status in ("member", "administrator", "creator")
+        or (new.status == "restricted" and new.is_member)
+    )
 
     if was_member or not is_member:
         return
 
-    user = event.new_chat_member.user
+    user = new.user
     inviter_id = None
 
     if event.invite_link:
         row = db.execute(
-            "SELECT user_id FROM links WHERE invite_link=?",
+            "SELECT user_id FROM links WHERE invite_link = ?",
             (event.invite_link.invite_link,)
         ).fetchone()
 
@@ -181,7 +193,16 @@ def main():
         ChatMemberHandler(track_join, ChatMemberHandler.CHAT_MEMBER)
     )
 
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    base_url = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
+    port = int(os.environ.get("PORT", 10000))
+
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=port,
+        url_path="telegram",
+        webhook_url=f"{base_url}/telegram",
+        allowed_updates=Update.ALL_TYPES,
+    )
 
 
 if __name__ == "__main__":
