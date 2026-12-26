@@ -756,7 +756,7 @@ async def admin_input_handler(update, context):
         return
 
     action = context.user_data.get("admin_action")
-if not action:
+    if not action:
         return
 
     if message.text == "🔙 منوی اصلی":
