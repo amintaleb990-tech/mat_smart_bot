@@ -1,9 +1,8 @@
 
 import os
-import sys
-import asyncio
 import sqlite3
 import logging
+import asyncio
 from urllib.parse import quote
 
 from telegram import (
@@ -12,12 +11,7 @@ from telegram import (
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
 )
-from telegram.error import (
-    BadRequest,
-    Forbidden,
-    RetryAfter,
-    TelegramError,
-)
+from telegram.error import TelegramError, Forbidden, RetryAfter
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -25,206 +19,45 @@ from telegram.ext import (
     ChatMemberHandler,
     MessageHandler,
     ContextTypes,
+    ApplicationHandlerStop,
     filters,
 )
 
 # ==================================================
-# CONFIG
+# تنظیمات
 # ==================================================
 
-TOKEN = os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
+TOKEN = (
+    os.getenv("BOT_TOKEN")
+    or os.getenv("TELEGRAM_BOT_TOKEN")
+    or os.getenv("TELEGRAM_TOKEN")
+    or os.getenv("TOKEN")
+)
+
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+CHANNEL_ID = os.getenv("CHANNEL_ID", "@smart_irani1405")
+SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "p_mat_smartworld")
+DB_PATH = os.getenv("DB_PATH", "referrals.db")
 
 if not TOKEN:
-    raise RuntimeError("BOT_TOKEN is not configured")
+    raise RuntimeError("توکن ربات تنظیم نشده است.")
 
-ADMIN_ID = int(os.environ["ADMIN_ID"])
-CHANNEL_ID = os.getenv("CHANNEL_ID", "@smart_irani1405")
-
-SUPPORT_USERNAME = "p_mat_smartworld"
-CHANNEL_POST_URL = "https://t.me/smart_irani1405/184"
-
-DB_PATH = "referrals.db"
-REWARD_TARGET = 50
-REWARD_AMOUNT = 1
-
-# ==================================================
-# LOGGING
-# ==================================================
+if ADMIN_ID == 0:
+    raise RuntimeError("ADMIN_ID تنظیم نشده است.")
 
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
 )
 
 logger = logging.getLogger(__name__)
 
-# ==================================================
-# DATABASE
-# ==================================================
-
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
-db.execute("PRAGMA journal_mode=WAL")
-db.execute("PRAGMA foreign_keys=ON")
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS members (
-    user_id INTEGER PRIMARY KEY,
-    username TEXT,
-    first_name TEXT,
-    inviter_id INTEGER
-)
-""")
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS links (
-    user_id INTEGER UNIQUE,
-    invite_link TEXT UNIQUE
-)
-""")
-
-# Migration for existing databases
-member_columns = {
-    row[1] for row in db.execute("PRAGMA table_info(members)").fetchall()
-}
-
-if "pending_inviter_id" not in member_columns:
-    db.execute(
-        "ALTER TABLE members ADD COLUMN pending_inviter_id INTEGER"
-    )
-
-if "ever_joined" not in member_columns:
-    db.execute(
-        "ALTER TABLE members ADD COLUMN ever_joined INTEGER DEFAULT 0"
-    )
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS reward_claims (
-    user_id INTEGER PRIMARY KEY,
-    status TEXT DEFAULT 'pending',
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-)
-""")
-
-db.commit()
-
-
-def register_member(user):
-    db.execute("""
-        INSERT INTO members (
-            user_id, username, first_name
-        )
-        VALUES (?, ?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET
-            username = excluded.username,
-            first_name = excluded.first_name
-    """, (user.id, user.username, user.first_name))
-
-    db.commit()
-
-
-def get_referral_count(user_id):
-    return db.execute(
-        "SELECT COUNT(*) FROM members WHERE inviter_id = ?",
-        (user_id,)
-    ).fetchone()[0]
-
-
-def get_total_members():
-    return db.execute(
-        "SELECT COUNT(*) FROM members"
-    ).fetchone()[0]
-
 
 # ==================================================
-# KEYBOARDS
+# متن خوشامدگویی
 # ==================================================
 
-def main_menu(user_id):
-    keyboard = [
-        [
-            "👥 لیست دعوت‌شدگان من",
-            "🔗 دریافت لینک دعوت",
-        ],
-        [
-            "📊 آمار دعوت‌های من",
-            "🎁 جوایز من",
-        ],
-        [
-            "💬 تماس با پشتیبانی",
-        ],
-    ]
-
-    if user_id == ADMIN_ID:
-        keyboard.append(["👑 پنل مدیریت"])
-
-    return ReplyKeyboardMarkup(
-        keyboard,
-        resize_keyboard=True,
-        is_persistent=True,
-    )
-
-
-def admin_menu():
-    keyboard = [
-        [
-            "📢 ارسال پیام همگانی",
-            "👥 تعداد اعضای ربات",
-        ],
-        [
-            "📊 آمار دعوت کاربران",
-            "🔍 جزئیات دعوت‌ها",
-        ],
-        [
-            "🔙 منوی اصلی",
-        ],
-    ]
-
-    return ReplyKeyboardMarkup(
-        keyboard,
-        resize_keyboard=True,
-        is_persistent=True,
-    )
-
-
-# ==================================================
-# CHANNEL MEMBERSHIP
-# ==================================================
-
-async def check_channel_membership(bot, user_id):
-    """
-    Returns:
-        True  = user is already a member
-        False = user is not a member
-        None  = membership could not be checked
-    """
-    try:
-        member = await bot.get_chat_member(
-            chat_id=CHANNEL_ID,
-            user_id=user_id,
-        )
-
-        return (
-            member.status in ("member", "administrator", "creator")
-            or (
-                member.status == "restricted"
-                and getattr(member, "is_member", False)
-            )
-        )
-
-    except TelegramError:
-        logger.exception(
-            "Could not check channel membership for %s",
-            user_id
-        )
-        return None
-
-
-# ==================================================
-# WELCOME / START
-# ==================================================
-
-WELCOME_TEXT = """
-👑 سلام رفیق! به دنیای MAT SMART WORLD خوش اومدی! 💎
+WELCOME_TEXT = """👑 سلام رفیق! به دنیای MAT SMART WORLD خوش اومدی! 💎
 
 🧠 یه پیشنهاد متفاوت برات دارم...
 
@@ -259,29 +92,283 @@ WELCOME_TEXT = """
 ━━━━━━━━━━━━━━━━
 
 💎 MAT SMART WORLD
-👑
-"""
+👑"""
 
+
+PROMO_TEXT = """😍🚀 ببین من چه چیزی پیدا کردم!
+
+من اتفاقی با کانال MAT SMART WORLD آشنا شدم و واقعاً فکر نمی‌کردم توی کمتر از یک ساعت این‌همه چیز درباره دنیای ارز دیجیتال یاد بگیرم! 🤯💎
+
+با چندتا ویس و کلیپ کوتاه و خیلی ساده فهمیدم:
+🔥 بلاکچین اصلاً چیه؟
+💰 ارزهای دیجیتال چطور کار می‌کنن؟
+🧠 قرارداد هوشمند یعنی چی؟
+📊 چطور فرصت‌های این بازار رو بررسی کنیم؟
+
+تازه کلی نکته و پیشنهاد جذاب هم یاد گرفتم که قبلاً حتی اسمشون رو نشنیده بودم! 😍
+
+گفتم تو هم از دستش ندی، بیا یه نگاهی بنداز؛ ضرر نداره یه چیز جدید یاد بگیری! ❤️👇
+
+🔗 لینک اختصاصی من:"""
+
+
+# ==================================================
+# منوها
+# ==================================================
+
+USER_MENU = [
+    ["👥 لیست دعوت‌شدگان من", "🔗 دریافت لینک دعوت"],
+    ["📊 آمار دعوت‌های من", "🎁 جوایز من"],
+    ["💬 تماس با پشتیبانی"],
+]
+
+ADMIN_MENU = [
+    ["📢 ارسال پیام همگانی", "👥 تعداد اعضای ربات"],
+    ["📊 آمار دعوت کاربران", "🔍 جزئیات دعوت‌ها"],
+    ["🔙 منوی اصلی"],
+]
+
+
+def main_keyboard(user_id):
+    rows = list(USER_MENU)
+
+    if user_id == ADMIN_ID:
+        rows.append(["👑 پنل مدیریت"])
+
+    return ReplyKeyboardMarkup(
+        rows,
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def admin_keyboard():
+    return ReplyKeyboardMarkup(
+        ADMIN_MENU,
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+# ==================================================
+# دیتابیس
+# ==================================================
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with get_db() as conn:
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS members (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                inviter_id INTEGER,
+                pending_inviter_id INTEGER,
+                ever_joined INTEGER DEFAULT 0
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS links (
+                user_id INTEGER UNIQUE,
+                invite_link TEXT UNIQUE
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS reward_claims (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                amount REAL DEFAULT 1,
+                status TEXT DEFAULT 'pending',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                paid_at TIMESTAMP
+            )
+        """)
+
+        # سازگاری با دیتابیس نسخه‌های قبلی
+        columns = {
+            row["name"]
+            for row in conn.execute(
+                "PRAGMA table_info(members)"
+            ).fetchall()
+        }
+
+        if "pending_inviter_id" not in columns:
+            conn.execute(
+                "ALTER TABLE members ADD COLUMN pending_inviter_id INTEGER"
+            )
+
+        if "ever_joined" not in columns:
+            conn.execute(
+                "ALTER TABLE members ADD COLUMN ever_joined INTEGER DEFAULT 0"
+            )
+
+
+def register_member(user):
+    with get_db() as conn:
+        conn.execute("""
+            INSERT INTO members(user_id, username, first_name)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                first_name = excluded.first_name
+        """, (
+            user.id,
+            user.username,
+            user.first_name,
+        ))
+
+
+def get_member(user_id):
+    with get_db() as conn:
+        return conn.execute(
+            "SELECT * FROM members WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+
+
+def get_referral_count(user_id):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS total FROM members WHERE inviter_id = ?",
+            (user_id,),
+        ).fetchone()
+
+        return row["total"]
+
+
+def get_total_members():
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS total FROM members"
+        ).fetchone()
+
+        return row["total"]
+
+
+def set_pending_inviter(user_id, inviter_id):
+    if user_id == inviter_id:
+        return
+
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT inviter_id, ever_joined, pending_inviter_id "
+            "FROM members WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+
+        if row:
+            if row["inviter_id"] is not None:
+                return
+
+            if row["ever_joined"]:
+                return
+
+            if row["pending_inviter_id"] is not None:
+                return
+
+            conn.execute(
+                "UPDATE members SET pending_inviter_id = ? WHERE user_id = ?",
+                (inviter_id, user_id),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO members(user_id, pending_inviter_id) VALUES (?, ?)",
+                (user_id, inviter_id),
+            )
+
+
+# ==================================================
+# بررسی عضویت کانال
+# ==================================================
+
+async def check_channel_membership(context, user_id):
+    try:
+        member = await context.bot.get_chat_member(
+            CHANNEL_ID,
+            user_id,
+        )
+
+        if member.status in ("creator", "administrator", "member"):
+            return True
+
+        if member.status == "restricted":
+            return bool(getattr(member, "is_member", False))
+
+        return False
+
+    except TelegramError:
+        logger.exception("خطا در بررسی عضویت کانال")
+        return None
+
+
+# ==================================================
+# لینک اختصاصی کانال برای هر دعوت‌کننده
+# ==================================================
+
+def find_inviter_by_link(invite_link):
+    if not invite_link:
+        return None
+
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT user_id FROM links WHERE invite_link = ?",
+            (invite_link,),
+        ).fetchone()
+
+        return row["user_id"] if row else None
+
+
+async def get_or_create_invite(context, inviter_id):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT invite_link FROM links WHERE user_id = ?",
+            (inviter_id,),
+        ).fetchone()
+
+        if row:
+            return row["invite_link"]
+
+    invite = await context.bot.create_chat_invite_link(
+        chat_id=CHANNEL_ID,
+        name=f"ref-{inviter_id}",
+    )
+
+    with get_db() as conn:
+        conn.execute("""
+            INSERT INTO links(user_id, invite_link)
+            VALUES (?, ?)
+            ON CONFLICT(user_id) DO NOTHING
+        """, (inviter_id, invite.invite_link))
+
+        row = conn.execute(
+            "SELECT invite_link FROM links WHERE user_id = ?",
+            (inviter_id,),
+        ).fetchone()
+
+        return row["invite_link"]
+
+
+# ==================================================
+# شروع ربات
+# ==================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     user = update.effective_user
+
+    if not user:
+        return
 
     register_member(user)
 
-    # Check whether this user has already joined the channel.
-    membership = await check_channel_membership(
-        context.bot,
-        user.id
-    )
-
-    if membership is True:
-        db.execute(
-            "UPDATE members SET ever_joined = 1 WHERE user_id = ?",
-            (user.id,)
-        )
-        db.commit()
-
-    # Process referral deep link: /start ref_123456
     if context.args:
         argument = context.args[0]
 
@@ -290,457 +377,411 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 inviter_id = int(argument.replace("ref_", "", 1))
 
                 if inviter_id != user.id:
-                    inviter_exists = db.execute(
-                        "SELECT user_id FROM members WHERE user_id = ?",
-                        (inviter_id,)
-                    ).fetchone()
 
-                    current = db.execute("""
-                        SELECT inviter_id, pending_inviter_id, ever_joined
-                        FROM members
-                        WHERE user_id = ?
-                    """, (user.id,)).fetchone()
+                    membership = await check_channel_membership(
+                        context,
+                        user.id,
+                    )
 
-                    if (
-                        inviter_exists
-                        and current
-                        and current[0] is None
-                        and current[1] is None
-                        and not current[2]
-                        and membership is False
-                    ):
-                        db.execute("""
-                            UPDATE members
-                            SET pending_inviter_id = ?
-                            WHERE user_id = ?
-                        """, (inviter_id, user.id))
+                    if membership is False:
+                        set_pending_inviter(user.id, inviter_id)
 
-                        db.commit()
+                    elif membership is True:
+                        with get_db() as conn:
+                            conn.execute(
+                                "UPDATE members SET ever_joined = 1 "
+                                "WHERE user_id = ?",
+                                (user.id,),
+                            )
 
-            except (ValueError, TypeError):
-                logger.warning("Invalid referral start parameter")
+            except ValueError:
+                pass
 
-    training_keyboard = InlineKeyboardMarkup([
+    await update.effective_message.reply_text(
+        WELCOME_TEXT,
+        reply_markup=main_keyboard(user.id),
+    )
+
+    keyboard = InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
                 "🚀 شروع آموزش",
-                callback_data="start_training"
+                callback_data="start_training",
             )
         ]
     ])
 
-    await update.message.reply_text(
-        WELCOME_TEXT,
-        reply_markup=main_menu(user.id),
-    )
-
-    await update.message.reply_text(
-        "👇 برای ورود به کانال و شروع مسیر آموزشی روی دکمه زیر بزن:",
-        reply_markup=training_keyboard,
+    await update.effective_message.reply_text(
+        "برای شروع آموزش روی دکمه زیر بزن:",
+        reply_markup=keyboard,
     )
 
 
 # ==================================================
-# CHANNEL INVITE LINKS
+# دکمه شروع آموزش
 # ==================================================
 
-async def get_or_create_channel_invite(bot, inviter_id):
-    row = db.execute(
-        "SELECT invite_link FROM links WHERE user_id = ?",
-        (inviter_id,)
-    ).fetchone()
+async def start_training(update, context):
 
-    if row:
-        return row[0]
-
-    invite = await bot.create_chat_invite_link(
-        chat_id=CHANNEL_ID,
-        name=f"ref-{inviter_id}",
-    )
-
-    link_url = invite.invite_link
-
-    db.execute("""
-        INSERT INTO links (user_id, invite_link)
-        VALUES (?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET
-            invite_link = excluded.invite_link
-    """, (inviter_id, link_url))
-
-    db.commit()
-
-    return link_url
-
-
-# ==================================================
-# START TRAINING
-# ==================================================
-
-async def start_training(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
 
-    user = query.from_user
+    user_id = query.from_user.id
+    member = get_member(user_id)
 
-    row = db.execute("""
-        SELECT pending_inviter_id, inviter_id, ever_joined
-        FROM members
-        WHERE user_id = ?
-    """, (user.id,)).fetchone()
-
-    pending_inviter = row[0] if row else None
-
-    membership = await check_channel_membership(
-        context.bot,
-        user.id
+    inviter_id = (
+        member["pending_inviter_id"]
+        if member else None
     )
 
-    if membership is True:
-        db.execute(
-            "UPDATE members SET ever_joined = 1 WHERE user_id = ?",
-            (user.id,)
-        )
-        db.commit()
-
-        await query.message.reply_text(
-            "✅ شما از قبل عضو کانال هستید!\n\n"
-            "برای شروع آموزش از اولین پیام کانال استفاده کنید:",
-            reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton(
-                        "🎧 مشاهده اولین پیام کانال",
-                        url=CHANNEL_POST_URL,
-                    )
-                ]
-            ])
-        )
-        return
-
-    if pending_inviter:
-        try:
-            invite_url = await get_or_create_channel_invite(
-                context.bot,
-                pending_inviter
+    try:
+        if inviter_id:
+            channel_link = await get_or_create_invite(
+                context,
+                int(inviter_id),
+            )
+        else:
+            channel_link = (
+                "https://t.me/"
+                + str(CHANNEL_ID).replace("@", "")
             )
 
-        except TelegramError:
-            logger.exception("Could not create inviter channel link")
-
-            await query.message.reply_text(
-                "❌ ساخت لینک عضویت انجام نشد!\n\n"
-                "لطفاً مطمئن شوید ربات در کانال ادمین است "
-                "و اجازه ساخت لینک دعوت دارد."
-            )
-            return
-
-    else:
-        invite_url = "https://t.me/smart_irani1405"
-
-    await query.message.reply_text(
-        "🚀 برای شروع آموزش، ابتدا عضو کانال MAT SMART WORLD شو.\n\n"
-        "🎧 بعد از عضویت، لینک اولین پیام آموزشی به‌صورت خودکار برایت ارسال می‌شود.",
-        reply_markup=InlineKeyboardMarkup([
+        keyboard = InlineKeyboardMarkup([
             [
                 InlineKeyboardButton(
-                    "💎 عضویت در کانال",
-                    url=invite_url,
+                    "📢 ورود به کانال",
+                    url=channel_link,
                 )
             ]
         ])
-    )
 
-
-# ==================================================
-# PERSONAL REFERRAL LINK
-# ==================================================
-
-async def send_invite_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-
-    try:
-        bot_info = await context.bot.get_me()
-        bot_username = bot_info.username
-
-        referral_url = (
-            f"https://t.me/{bot_username}?start=ref_{user.id}"
-        )
-
-        promotional_text = (
-            "😍🚀 ببین من چه چیزی پیدا کردم!\n\n"
-            "من اتفاقی با کانال MAT SMART WORLD آشنا شدم "
-            "و واقعاً فکر نمی‌کردم توی کمتر از یک ساعت "
-            "این‌همه چیز درباره دنیای ارز دیجیتال یاد بگیرم! 🤯💎\n\n"
-            "با چندتا ویس و کلیپ کوتاه و خیلی ساده فهمیدم:\n"
-            "🔥 بلاکچین اصلاً چیه؟\n"
-            "💰 ارزهای دیجیتال چطور کار می‌کنن؟\n"
-            "🧠 قرارداد هوشمند یعنی چی؟\n"
-            "📊 چطور فرصت‌های این بازار رو بررسی کنیم؟\n\n"
-            "تازه کلی نکته و پیشنهاد جذاب هم یاد گرفتم "
-            "که قبلاً حتی اسمشون رو نشنیده بودم! 😍\n\n"
-            "گفتم تو هم از دستش ندی، بیا یه نگاهی بنداز؛ "
-            "ضرر نداره یه چیز جدید یاد بگیری! ❤️👇"
-        )
-
-        share_url = (
-            "https://t.me/share/url?"
-            f"url={quote(referral_url)}"
-            f"&text={quote(promotional_text)}"
-        )
-
-        text = (
-            "🎉 لینک دعوت اختصاصی شما آماده است!\n\n"
-            f"🔗 {referral_url}\n\n"
-            "📢 این لینک را برای دوستانتان ارسال کنید.\n"
-            "وقتی دوستتان از طریق این لینک وارد ربات شود "
-            "و سپس از لینک اختصاصی شما عضو کانال شود، "
-            "دعوت او برای شما ثبت خواهد شد.\n\n"
-            "🎁 با ۵۰ دعوت موفق، یک دلار جایزه دریافت می‌کنید!"
-        )
-
-        await update.effective_message.reply_text(
-            text,
-            reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton(
-                        "📤 اشتراک‌گذاری لینک دعوت",
-                        url=share_url,
-                    )
-                ]
-            ])
+        await query.message.reply_text(
+            "برای ورود به کانال و شروع آموزش روی دکمه زیر بزن 👇",
+            reply_markup=keyboard,
         )
 
     except TelegramError:
-        logger.exception("Could not generate referral link")
+        logger.exception("خطا در ساخت لینک کانال")
 
-        await update.effective_message.reply_text(
-            "❌ دریافت لینک دعوت انجام نشد.\n\n"
-            "لطفاً کمی بعد دوباره تلاش کنید."
+        await query.message.reply_text(
+            "ساخت لینک دعوت انجام نشد!\n"
+            "مطمئن شو ربات در کانال ادمین است و اجازه ساخت لینک دعوت دارد."
         )
 
 
 # ==================================================
-# USER STATS
+# لینک دعوت ربات
 # ==================================================
 
-async def send_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def send_referral_link(update, context):
+
     user = update.effective_user
-    total = get_referral_count(user.id)
+    register_member(user)
 
-    remaining = max(0, REWARD_TARGET - total)
+    bot = await context.bot.get_me()
 
-    text = (
-        "📊 آمار دعوت‌های شما\n\n"
-        f"👥 تعداد دعوت‌های موفق: {total} نفر\n"
-        f"🎯 هدف دریافت جایزه: {REWARD_TARGET} نفر\n"
-        f"📌 تعداد باقی‌مانده: {remaining} نفر\n\n"
+    referral_url = (
+        f"https://t.me/{bot.username}?start=ref_{user.id}"
     )
 
-    if total >= REWARD_TARGET:
-        text += "🎉 تبریک! شما به حد نصاب جایزه رسیده‌اید.\n"
+    share_url = (
+        "https://t.me/share/url?url="
+        + quote(referral_url, safe="")
+        + "&text="
+        + quote(PROMO_TEXT, safe="")
+    )
 
-    text += "\n💎 MAT SMART WORLD"
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "📤 اشتراک‌گذاری متن و لینک",
+                url=share_url,
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "🔗 لینک اختصاصی من",
+                url=referral_url,
+            )
+        ],
+    ])
 
-    await update.effective_message.reply_text(text)
+    await update.effective_message.reply_text(
+        f"🔗 لینک اختصاصی دعوت شما:\n\n{referral_url}\n\n"
+        "با دکمه اشتراک‌گذاری، متن معرفی و لینک شما آماده ارسال می‌شود.",
+        reply_markup=keyboard,
+        disable_web_page_preview=True,
+    )
 
 
 # ==================================================
-# USER REFERRALS
+# آمار دعوت‌ها
 # ==================================================
 
-async def send_referrals(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
+async def show_stats(update, context):
 
-    rows = db.execute("""
-        SELECT user_id, first_name, username
-        FROM members
-        WHERE inviter_id = ?
-        ORDER BY rowid DESC
-        LIMIT 50
-    """, (user.id,)).fetchall()
+    user_id = update.effective_user.id
+    count = get_referral_count(user_id)
 
-    total = get_referral_count(user.id)
+    rewards = count // 50
+    remaining = 50 - (count % 50)
+
+    if remaining == 0:
+        remaining = 50
+
+    await update.effective_message.reply_text(
+        f"📊 آمار دعوت‌های شما\n\n"
+        f"👥 دعوت‌های موفق: {count}\n"
+        f"💰 پاداش کسب‌شده: ${rewards}\n"
+        f"🎯 تا پاداش بعدی: {remaining} دعوت"
+    )
+
+
+# ==================================================
+# لیست دعوت‌شدگان
+# ==================================================
+
+async def show_referrals(update, context):
+
+    user_id = update.effective_user.id
+
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT first_name, username, user_id
+            FROM members
+            WHERE inviter_id = ?
+            ORDER BY user_id DESC
+            LIMIT 100
+        """, (user_id,)).fetchall()
 
     if not rows:
-        text = (
-            "👥📋 لیست دعوت‌شدگان من\n\n"
-            "هنوز کسی با لینک اختصاصی شما عضو کانال نشده است."
+        await update.effective_message.reply_text(
+            "هنوز کسی با لینک شما عضو کانال نشده است."
+        )
+        return
+
+    lines = ["👥 دعوت‌شدگان شما:\n"]
+
+    for number, row in enumerate(rows, 1):
+
+        name = row["first_name"] or "بدون نام"
+
+        username = (
+            "@" + row["username"]
+            if row["username"]
+            else "بدون یوزرنیم"
         )
 
-    else:
-        text = "👥📋 لیست دعوت‌شدگان شما\n\n"
-
-        for index, row in enumerate(rows, start=1):
-            user_id, first_name, username = row
-
-            name = first_name or "کاربر"
-
-            if username:
-                text += f"{index}. {name} (@{username})\n"
-            else:
-                text += f"{index}. {name}\n"
-
-        text += f"\n📊 تعداد کل دعوت‌های موفق: {total} نفر"
-
-        if total > len(rows):
-            text += "\nفقط ۵۰ نفر اول نمایش داده شده‌اند."
-
-    await update.effective_message.reply_text(text)
-
-
-# ==================================================
-# REWARDS
-# ==================================================
-
-async def rewards(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-
-    total = get_referral_count(user.id)
-    remaining = max(0, REWARD_TARGET - total)
-
-    claim = db.execute(
-        "SELECT status FROM reward_claims WHERE user_id = ?",
-        (user.id,)
-    ).fetchone()
-
-    text = (
-        "🎁 جوایز MAT SMART WORLD\n\n"
-        "🏆 جایزه شما برای دعوت ۵۰ نفر:\n"
-        "💵 یک دلار\n\n"
-        f"👥 دعوت‌های موفق شما: {total} از {REWARD_TARGET}\n"
-        f"📌 تعداد باقی‌مانده: {remaining}\n\n"
-    )
-
-    if total < REWARD_TARGET:
-        text += (
-            f"🔥 فقط {remaining} دعوت موفق دیگر نیاز دارید "
-            "تا واجد شرایط دریافت جایزه شوید."
-        )
-
-    elif claim and claim[0] == "pending":
-        text += (
-            "✅ درخواست جایزه شما قبلاً ثبت شده است.\n\n"
-            "برای پیگیری پرداخت، با پشتیبانی در ارتباط باشید."
-        )
-
-    elif claim and claim[0] == "paid":
-        text += "🎉 جایزه شما قبلاً پرداخت شده است."
-
-    else:
-        db.execute("""
-            INSERT OR IGNORE INTO reward_claims (user_id, status)
-            VALUES (?, 'pending')
-        """, (user.id,))
-        db.commit()
-
-        text += (
-            "🎉 تبریک! شما واجد شرایط دریافت جایزه هستید.\n\n"
-            "برای دریافت یک دلار، آدرس کیف پول خود را "
-            "برای پشتیبانی ارسال کنید."
+        lines.append(
+            f"{number}. {name} | {username} | ID: {row['user_id']}"
         )
 
     await update.effective_message.reply_text(
-        text,
-        reply_markup=InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(
-                    "💬 ارسال آدرس کیف پول به پشتیبانی",
-                    url=f"https://t.me/{SUPPORT_USERNAME}",
-                )
-            ]
-        ])
+        "\n".join(lines)
     )
 
 
 # ==================================================
-# ADMIN PANEL
+# جوایز کاربران
 # ==================================================
 
-async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def show_rewards(update, context):
+
+    user_id = update.effective_user.id
+    count = get_referral_count(user_id)
+
+    eligible = count // 50
+
+    with get_db() as conn:
+
+        claims = conn.execute(
+            "SELECT COUNT(*) AS total FROM reward_claims WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()["total"]
+
+        pending = conn.execute(
+            "SELECT COUNT(*) AS total FROM reward_claims "
+            "WHERE user_id = ? AND status = 'pending'",
+            (user_id,),
+        ).fetchone()["total"]
+
+        paid = conn.execute(
+            "SELECT COUNT(*) AS total FROM reward_claims "
+            "WHERE user_id = ? AND status = 'paid'",
+            (user_id,),
+        ).fetchone()["total"]
+
+        missing = max(0, eligible - claims)
+
+        for _ in range(missing):
+            conn.execute(
+                "INSERT INTO reward_claims(user_id, amount, status) "
+                "VALUES (?, 1, 'pending')",
+                (user_id,),
+            )
+
+    if count < 50:
+
+        await update.effective_message.reply_text(
+            f"🎁 جوایز من\n\n"
+            f"دعوت‌های موفق: {count}\n"
+            f"برای دریافت اولین پاداش یک‌دلاری باید ۵۰ دعوت موفق داشته باشی.\n"
+            f"تعداد باقی‌مانده: {50 - count}"
+        )
+
+        return
+
+    await update.effective_message.reply_text(
+        f"🎉 تبریک! شما واجد شرایط دریافت ${eligible} پاداش هستید.\n\n"
+        f"🕓 درخواست‌های در انتظار پرداخت: {pending + missing}\n"
+        f"✅ درخواست‌های پرداخت‌شده: {paid}\n\n"
+        f"برای دریافت پاداش، آدرس کیف پول خود را به پشتیبانی بفرست:\n"
+        f"@{SUPPORT_USERNAME}"
+    )
+
+
+# ==================================================
+# پنل مدیریت
+# ==================================================
+
+async def admin_panel(update, context):
+
     if update.effective_user.id != ADMIN_ID:
         await update.effective_message.reply_text(
-            "⛔ شما اجازه دسترسی به پنل مدیریت را ندارید."
+            "⛔️ شما اجازه دسترسی ندارید."
         )
         return
 
+    context.user_data.pop("admin_action", None)
+
     await update.effective_message.reply_text(
-        "👑 پنل مدیریت MAT SMART WORLD\n\n"
-        "یکی از گزینه‌های زیر را انتخاب کنید:",
-        reply_markup=admin_menu(),
+        "👑 پنل مدیریت",
+        reply_markup=admin_keyboard(),
     )
 
 
-async def admin_member_count(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def admin_member_count(update, context):
+
     if update.effective_user.id != ADMIN_ID:
         return
 
-    total = get_total_members()
-
-    joined = db.execute(
-        "SELECT COUNT(*) FROM members WHERE ever_joined = 1"
-    ).fetchone()[0]
-
-    referrals_total = db.execute(
-        "SELECT COUNT(*) FROM members WHERE inviter_id IS NOT NULL"
-    ).fetchone()[0]
-
     await update.effective_message.reply_text(
-        "👑 آمار کلی ربات\n\n"
-        f"👥 کل کاربران ثبت‌شده در ربات: {total}\n"
-        f"💎 اعضای ثبت‌شده کانال: {joined}\n"
-        f"🎯 دعوت‌های موفق ثبت‌شده: {referrals_total}"
+        f"👥 تعداد اعضای ثبت‌شده ربات: {get_total_members()}"
     )
 
 
-async def admin_referral_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def admin_referral_stats(update, context):
+
     if update.effective_user.id != ADMIN_ID:
         return
 
-    rows = db.execute("""
-        SELECT
-            m.user_id,
-            m.first_name,
-            m.username,
-            COUNT(r.user_id) AS total
-        FROM members m
-        LEFT JOIN members r ON r.inviter_id = m.user_id
-        GROUP BY m.user_id
-        ORDER BY total DESC
-        LIMIT 50
-    """).fetchall()
-
-    text = "📊 آمار دعوت کاربران\n\n"
-
-    for index, row in enumerate(rows, start=1):
-        user_id, first_name, username, total = row
-
-        name = first_name or "کاربر"
-
-        text += (
-            f"{index}. {name}\n"
-            f"   🆔 شناسه: {user_id}\n"
-            f"   👥 تعداد دعوت: {total} نفر\n\n"
-        )
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT
+                m.user_id,
+                m.first_name,
+                m.username,
+                COUNT(r.user_id) AS total
+            FROM members m
+            LEFT JOIN members r ON r.inviter_id = m.user_id
+            GROUP BY m.user_id
+            HAVING total > 0
+            ORDER BY total DESC
+            LIMIT 100
+        """).fetchall()
 
     if not rows:
-        text += "هنوز کاربری ثبت نشده است."
-
-    text += "\nبرای مشاهده اسامی دعوت‌شدگان، گزینه جزئیات دعوت‌ها را انتخاب کنید."
-
-    await update.effective_message.reply_text(text)
-
-
-async def admin_referral_details(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+        await update.effective_message.reply_text(
+            "هنوز دعوت موفقی ثبت نشده است."
+        )
         return
 
-    context.user_data["awaiting_referral_user_id"] = True
+    lines = ["📊 آمار دعوت کاربران:\n"]
+
+    for row in rows:
+
+        name = row["first_name"] or "بدون نام"
+
+        username = (
+            "@" + row["username"]
+            if row["username"]
+            else "بدون یوزرنیم"
+        )
+
+        lines.append(
+            f"{name} | {username} | "
+            f"ID: {row['user_id']} | دعوت: {row['total']}"
+        )
 
     await update.effective_message.reply_text(
-        "🔍 شناسه عددی کاربری را که می‌خواهید دعوت‌شدگانش را ببینید ارسال کنید.\n\n"
-        "برای لغو، دکمه بازگشت به منوی اصلی را بزنید."
+        "\n".join(lines)
     )
 
 
-async def show_admin_referrals(update: Update, user_id: int):
-    inviter = db.execute(
-        "SELECT first_name, username FROM members WHERE user
+async def admin_details_start(update, context):
+
+    if update.effective_user.id != ADMIN_ID:
+        return
+
+    context.user_data["admin_action"] = "details"
+
+    await update.effective_message.reply_text(
+        "شناسه عددی کاربر را ارسال کن:"
+    )
+
+
+async def admin_broadcast_start(update, context):
+
+    if update.effective_user.id != ADMIN_ID:
+        return
+
+    context.user_data["admin_action"] = "broadcast"
+
+    await update.effective_message.reply_text(
+        "پیام یا رسانه‌ای را که می‌خواهی برای همه اعضا ارسال شود بفرست.\n\n"
+        "برای لغو، دکمه منوی اصلی را بزن."
+    )
+
+
+# ==================================================
+# مدیریت پیام‌های ورودی ادمین
+# ==================================================
+
+async def admin_input_handler(update, context):
+
+    message = update.effective_message
+    user = update.effective_user
+
+    if not message or not user or user.id != ADMIN_ID:
+        return
+
+    action = context.user_data.get("admin_action")
+
+    if not action:
+        return
+
+    if message.text == "🔙 منوی اصلی":
+
+        context.user_data.pop("admin_action", None)
+
+        await message.reply_text(
+            "منوی اصلی",
+            reply_markup=main_keyboard(ADMIN_ID),
+        )
+
+        raise ApplicationHandlerStop
+
+    # جزئیات دعوت‌های یک کاربر
+    if action == "details":
+
+        try:
+            target_id = int(message.text.strip())
+        except (ValueError, AttributeError):
+            await message.reply_text(
+                "لطفاً فقط شناسه عددی ارسال کن."
+            )
+            raise ApplicationHandlerStop
+
+        context.user_data.pop("admin_action", None)
+
+        with ge
