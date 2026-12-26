@@ -756,8 +756,7 @@ async def admin_input_handler(update, context):
         return
 
     action = context.user_data.get("admin_action")
-
-    if not action:
+if not action:
         return
 
     if message.text == "🔙 منوی اصلی":
@@ -784,4 +783,425 @@ async def admin_input_handler(update, context):
 
         context.user_data.pop("admin_action", None)
 
-        with ge
+        with get_db() as conn:
+            rows = conn.execute("""
+                SELECT first_name, username, user_id
+                FROM members
+                WHERE inviter_id = ?
+                ORDER BY user_id DESC
+                LIMIT 100
+            """, (target_id,)).fetchall()
+
+        if not rows:
+
+            await message.reply_text(
+                "برای این کاربر دعوت‌شده‌ای ثبت نشده است."
+            )
+
+        else:
+
+            lines = [
+                f"جزئیات دعوت‌های کاربر {target_id}:\n"
+            ]
+
+            for row in rows:
+
+                username = (
+                    "@" + row["username"]
+                    if row["username"]
+                    else "بدون یوزرنیم"
+                )
+
+                lines.append(
+                    f"{row['first_name'] or 'بدون نام'} | "
+                    f"{username} | ID: {row['user_id']}"
+                )
+
+            await message.reply_text("\n".join(lines))
+
+        raise ApplicationHandlerStop
+
+    # ارسال همگانی
+    if action == "broadcast":
+
+        context.user_data.pop("admin_action", None)
+
+        with get_db() as conn:
+            user_ids = [
+                row["user_id"]
+                for row in conn.execute(
+                    "SELECT user_id FROM members"
+                ).fetchall()
+            ]
+
+        success = 0
+        failed = 0
+
+        await message.reply_text(
+            f"📢 ارسال پیام به {len(user_ids)} عضو شروع شد..."
+        )
+
+        for user_id in user_ids:
+
+            try:
+
+                await context.bot.copy_message(
+                    chat_id=user_id,
+                    from_chat_id=message.chat_id,
+                    message_id=message.message_id,
+                )
+
+                success += 1
+
+            except RetryAfter as error:
+
+                await asyncio.sleep(float(error.retry_after))
+
+                try:
+                    await context.bot.copy_message(
+                        chat_id=user_id,
+                        from_chat_id=message.chat_id,
+                        message_id=message.message_id,
+                    )
+                    success += 1
+
+                except TelegramError:
+                    failed += 1
+
+            except (Forbidden, TelegramError):
+                failed += 1
+
+            await asyncio.sleep(0.04)
+
+        await message.reply_text(
+            f"✅ ارسال همگانی تمام شد.\n\n"
+            f"موفق: {success}\n"
+            f"ناموفق: {failed}",
+            reply_markup=admin_keyboard(),
+        )
+
+        raise ApplicationHandlerStop
+
+
+# ==================================================
+# ثبت پرداخت جایزه توسط ادمین
+# ==================================================
+
+async def reward_paid(update, context):
+
+    if update.effective_user.id != ADMIN_ID:
+        return
+
+    if not context.args:
+
+        await update.effective_message.reply_text(
+            "روش استفاده:\n/reward_paid USER_ID"
+        )
+        return
+
+    try:
+        target_id = int(context.args[0])
+    except ValueError:
+
+        await update.effective_message.reply_text(
+            "شناسه کاربر باید عددی باشد."
+        )
+        return
+
+    with get_db() as conn:
+
+        row = conn.execute("""
+            SELECT id
+            FROM reward_claims
+            WHERE user_id = ? AND status = 'pending'
+            ORDER BY id
+            LIMIT 1
+        """, (target_id,)).fetchone()
+
+        if not row:
+
+            await update.effective_message.reply_text(
+                "درخواست پرداخت در انتظار برای این کاربر پیدا نشد."
+            )
+            return
+
+        conn.execute("""
+            UPDATE reward_claims
+            SET status = 'paid',
+                paid_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+        """, (row["id"],))
+
+    await update.effective_message.reply_text(
+        f"✅ یک پاداش برای کاربر {target_id} پرداخت‌شده ثبت شد."
+    )
+
+    try:
+        await context.bot.send_message(
+            target_id,
+            "🎉 پاداش شما توسط مدیریت پرداخت‌شده ثبت شد. ممنون از همراهی شما!"
+        )
+    except TelegramError:
+        pass
+
+
+# ==================================================
+# ردیابی ورود اعضا به کانال
+# ==================================================
+
+def is_member_status(member):
+    if member.status in ("creator", "administrator", "member"):
+        return True
+
+    if member.status == "restricted":
+        return bool(getattr(member, "is_member", False))
+
+    return False
+
+
+async def track_join(update, context):
+
+    event = update.chat_member
+
+    if not event:
+        return
+
+    # فقط تغییر وضعیت ورود به کانال
+    was_member = is_member_status(event.old_chat_member)
+    is_member = is_member_status(event.new_chat_member)
+
+    if was_member or not is_member:
+        return
+
+    user = event.new_chat_member.user
+
+    if user.is_bot:
+        return
+
+    # مطمئن شو رویداد مربوط به کانال هدف است
+    if str(event.chat.id) != str(CHANNEL_ID):
+        try:
+            target_chat = await context.bot.get_chat(CHANNEL_ID)
+            if event.chat.id != target_chat.id:
+                return
+        except TelegramError:
+            logger.exception("خطا در بررسی کانال رویداد")
+            return
+
+    register_member(user)
+
+    existing = get_member(user.id)
+
+    # جلوگیری از ثبت دوباره عضویت
+    if existing and existing["ever_joined"]:
+        return
+
+    invite_link = None
+
+    if event.invite_link:
+        invite_link = event.invite_link.invite_link
+
+    inviter_id = find_inviter_by_link(invite_link)
+
+    with get_db() as conn:
+
+        conn.execute("""
+            UPDATE members
+            SET inviter_id = COALESCE(inviter_id, ?),
+                pending_inviter_id = NULL,
+                ever_joined = 1
+            WHERE user_id = ?
+              AND ever_joined = 0
+        """, (inviter_id, user.id))
+
+    try:
+
+        await context.bot.send_message(
+            chat_id=user.id,
+            text=(
+                "🎉 به کانال MAT SMART WORLD خوش اومدی!\n\n"
+                "برای شروع آموزش از لینک زیر استفاده کن:\n"
+                "https://t.me/smart_irani1405/184"
+            ),
+            disable_web_page_preview=True,
+        )
+
+    except TelegramError:
+        logger.info(
+            "امکان ارسال پیام خصوصی به کاربر %s وجود نداشت.",
+            user.id,
+        )
+
+
+# ==================================================
+# منوی اصلی کاربران
+# ==================================================
+
+async def text_menu_handler(update, context):
+
+    message = update.effective_message
+    user = update.effective_user
+
+    if not message or not message.text or not user:
+        return
+
+    text = message.text.strip()
+
+    register_member(user)
+
+    if text == "🔗 دریافت لینک دعوت":
+
+        await send_referral_link(update, context)
+
+    elif text == "📊 آمار دعوت‌های من":
+
+        await show_stats(update, context)
+
+    elif text == "👥 لیست دعوت‌شدگان من":
+
+        await show_referrals(update, context)
+
+    elif text == "🎁 جوایز من":
+
+        await show_rewards(update, context)
+
+    elif text == "💬 تماس با پشتیبانی":
+
+        await message.reply_text(
+            f"💬 برای ارتباط با پشتیبانی پیام بده:\n"
+            f"@{SUPPORT_USERNAME}"
+        )
+
+    elif text == "👑 پنل مدیریت":
+
+        await admin_panel(update, context)
+
+    elif text == "📢 ارسال پیام همگانی" and user.id == ADMIN_ID:
+
+        await admin_broadcast_start(update, context)
+
+    elif text == "👥 تعداد اعضای ربات" and user.id == ADMIN_ID:
+
+        await admin_member_count(update, context)
+
+    elif text == "📊 آمار دعوت کاربران" and user.id == ADMIN_ID:
+
+        await admin_referral_stats(update, context)
+
+    elif text == "🔍 جزئیات دعوت‌ها" and user.id == ADMIN_ID:
+
+        await admin_details_start(update, context)
+
+    elif text == "🔙 منوی اصلی" and user.id == ADMIN_ID:
+
+        context.user_data.pop("admin_action", None)
+
+        await message.reply_text(
+            "منوی اصلی",
+            reply_markup=main_keyboard(user.id),
+        )
+
+
+# ==================================================
+# دستورهای کمکی
+# ==================================================
+
+async def stats_command(update, context):
+    await show_stats(update, context)
+
+
+async def referrals_command(update, context):
+    await show_referrals(update, context)
+
+
+async def error_handler(update, context):
+    logger.error(
+        "خطای پیش‌بینی‌نشده:",
+        exc_info=context.error,
+    )
+
+
+# ==================================================
+# اجرای ربات
+# ==================================================
+
+def main():
+
+    init_db()
+
+    application = (
+        Application.builder()
+        .token(TOKEN)
+        .build()
+    )
+
+    application.add_handler(
+        CommandHandler("start", start)
+    )
+
+    application.add_handler(
+        CommandHandler("link", send_referral_link)
+    )
+
+    application.add_handler(
+        CommandHandler("stats", stats_command)
+    )
+
+    application.add_handler(
+        CommandHandler("referrals", referrals_command)
+    )
+
+    application.add_handler(
+        CommandHandler("admin", admin_panel)
+    )
+
+    application.add_handler(
+        CommandHandler("reward_paid", reward_paid)
+    )
+
+    application.add_handler(
+        CallbackQueryHandler(
+            start_training,
+            pattern="^start_training$",
+        )
+    )
+
+    # پیام‌های در انتظار پنل مدیریت
+    application.add_handler(
+        MessageHandler(
+            filters.ALL & ~filters.COMMAND,
+            admin_input_handler,
+        ),
+        group=0,
+    )
+
+    # منوی کاربران
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            text_menu_handler,
+        ),
+        group=1,
+    )
+
+    # ردیابی عضویت کانال
+    application.add_handler(
+        ChatMemberHandler(
+            track_join,
+            ChatMemberHandler.CHAT_MEMBER,
+        )
+    )
+
+    application.add_error_handler(error_handler)
+
+    logger.info("ربات در حال اجراست...")
+
+    application.run_polling(
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=False,
+    )
+
+
+if __name__ == "__main__":
+    main()
+
