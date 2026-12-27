@@ -23,6 +23,7 @@ from telegram.ext import (
     filters,
 )
 
+
 # ==================================================
 # تنظیمات
 # ==================================================
@@ -36,7 +37,13 @@ TOKEN = (
 
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@smart_irani1405")
-SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "p_mat_smartworld")
+CHANNEL_POST_ID = int(os.getenv("CHANNEL_POST_ID", "1"))
+
+SUPPORT_USERNAME = os.getenv(
+    "SUPPORT_USERNAME",
+    "p_mat_smartworld"
+)
+
 DB_PATH = os.getenv("DB_PATH", "referrals.db")
 
 if not TOKEN:
@@ -156,7 +163,7 @@ def admin_keyboard():
 # ==================================================
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -193,7 +200,6 @@ def init_db():
             )
         """)
 
-        # سازگاری با دیتابیس نسخه‌های قبلی
         columns = {
             row["name"]
             for row in conn.execute(
@@ -203,12 +209,14 @@ def init_db():
 
         if "pending_inviter_id" not in columns:
             conn.execute(
-                "ALTER TABLE members ADD COLUMN pending_inviter_id INTEGER"
+                "ALTER TABLE members "
+                "ADD COLUMN pending_inviter_id INTEGER"
             )
 
         if "ever_joined" not in columns:
             conn.execute(
-                "ALTER TABLE members ADD COLUMN ever_joined INTEGER DEFAULT 0"
+                "ALTER TABLE members "
+                "ADD COLUMN ever_joined INTEGER DEFAULT 0"
             )
 
 
@@ -238,7 +246,11 @@ def get_member(user_id):
 def get_referral_count(user_id):
     with get_db() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) AS total FROM members WHERE inviter_id = ?",
+            """
+            SELECT COUNT(*) AS total
+            FROM members
+            WHERE inviter_id = ?
+            """,
             (user_id,),
         ).fetchone()
 
@@ -255,58 +267,87 @@ def get_total_members():
 
 
 def set_pending_inviter(user_id, inviter_id):
+
     if user_id == inviter_id:
-        return
+        return False
 
     with get_db() as conn:
+
         row = conn.execute(
-            "SELECT inviter_id, ever_joined, pending_inviter_id "
-            "FROM members WHERE user_id = ?",
+            """
+            SELECT inviter_id, ever_joined, pending_inviter_id
+            FROM members
+            WHERE user_id = ?
+            """,
             (user_id,),
         ).fetchone()
 
-        if row:
-            if row["inviter_id"] is not None:
-                return
+        if not row:
+            return False
 
-            if row["ever_joined"]:
-                return
+        if row["inviter_id"] is not None:
+            return False
 
-            if row["pending_inviter_id"] is not None:
-                return
+        if row["ever_joined"]:
+            return False
 
-            conn.execute(
-                "UPDATE members SET pending_inviter_id = ? WHERE user_id = ?",
-                (inviter_id, user_id),
-            )
-        else:
-            conn.execute(
-                "INSERT INTO members(user_id, pending_inviter_id) VALUES (?, ?)",
-                (user_id, inviter_id),
-            )
+        if row["pending_inviter_id"] is not None:
+            return False
+
+        cursor = conn.execute(
+            """
+            UPDATE members
+            SET pending_inviter_id = ?
+            WHERE user_id = ?
+              AND inviter_id IS NULL
+              AND ever_joined = 0
+              AND pending_inviter_id IS NULL
+            """,
+            (inviter_id, user_id),
+        )
+
+        return cursor.rowcount > 0
 
 
 # ==================================================
 # بررسی عضویت کانال
 # ==================================================
 
+def is_member_status(member):
+
+    if member.status in (
+        "creator",
+        "administrator",
+        "member",
+    ):
+        return True
+
+    if member.status == "restricted":
+        return bool(
+            getattr(member, "is_member", False)
+        )
+
+    return False
+
+
 async def check_channel_membership(context, user_id):
+
     try:
+
         member = await context.bot.get_chat_member(
             CHANNEL_ID,
             user_id,
         )
 
-        if member.status in ("creator", "administrator", "member"):
-            return True
-
-        if member.status == "restricted":
-            return bool(getattr(member, "is_member", False))
-
-        return False
+        return is_member_status(member)
 
     except TelegramError:
-        logger.exception("خطا در بررسی عضویت کانال")
+
+        logger.exception(
+            "خطا در بررسی عضویت کاربر %s",
+            user_id,
+        )
+
         return None
 
 
@@ -315,12 +356,18 @@ async def check_channel_membership(context, user_id):
 # ==================================================
 
 def find_inviter_by_link(invite_link):
+
     if not invite_link:
         return None
 
     with get_db() as conn:
+
         row = conn.execute(
-            "SELECT user_id FROM links WHERE invite_link = ?",
+            """
+            SELECT user_id
+            FROM links
+            WHERE invite_link = ?
+            """,
             (invite_link,),
         ).fetchone()
 
@@ -328,9 +375,15 @@ def find_inviter_by_link(invite_link):
 
 
 async def get_or_create_invite(context, inviter_id):
+
     with get_db() as conn:
+
         row = conn.execute(
-            "SELECT invite_link FROM links WHERE user_id = ?",
+            """
+            SELECT invite_link
+            FROM links
+            WHERE user_id = ?
+            """,
             (inviter_id,),
         ).fetchone()
 
@@ -343,18 +396,119 @@ async def get_or_create_invite(context, inviter_id):
     )
 
     with get_db() as conn:
+
         conn.execute("""
             INSERT INTO links(user_id, invite_link)
             VALUES (?, ?)
             ON CONFLICT(user_id) DO NOTHING
-        """, (inviter_id, invite.invite_link))
+        """, (
+            inviter_id,
+            invite.invite_link,
+        ))
 
         row = conn.execute(
-            "SELECT invite_link FROM links WHERE user_id = ?",
+            """
+            SELECT invite_link
+            FROM links
+            WHERE user_id = ?
+            """,
             (inviter_id,),
         ).fetchone()
 
         return row["invite_link"]
+
+
+# ==================================================
+# تکمیل عضویت و ثبت دعوت
+# ==================================================
+
+async def complete_membership(
+    context,
+    user_id,
+    invite_link=None,
+):
+
+    linked_inviter = find_inviter_by_link(
+        invite_link
+    )
+
+    with get_db() as conn:
+
+        row = conn.execute(
+            """
+            SELECT inviter_id, pending_inviter_id, ever_joined
+            FROM members
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+
+        if not row:
+            return False
+
+        if row["ever_joined"]:
+            return False
+
+        inviter_id = linked_inviter
+
+        if inviter_id is None:
+            inviter_id = row["pending_inviter_id"]
+
+        if inviter_id == user_id:
+            inviter_id = None
+
+        cursor = conn.execute(
+            """
+            UPDATE members
+            SET inviter_id = COALESCE(inviter_id, ?),
+                pending_inviter_id = NULL,
+                ever_joined = 1
+            WHERE user_id = ?
+              AND ever_joined = 0
+            """,
+            (inviter_id, user_id),
+        )
+
+        if cursor.rowcount == 0:
+            return False
+
+    # ارسال اولین پست کانال
+    try:
+
+        await context.bot.copy_message(
+            chat_id=user_id,
+            from_chat_id=CHANNEL_ID,
+            message_id=CHANNEL_POST_ID,
+        )
+
+    except TelegramError:
+
+        logger.exception(
+            "ارسال پست اول کانال برای کاربر %s ناموفق بود.",
+            user_id,
+        )
+
+    # ارسال پیام خوشامدگویی فعلی
+    try:
+
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=(
+                "🎉 به کانال MAT SMART WORLD خوش اومدی!\n\n"
+                "برای شروع آموزش از لینک زیر استفاده کن:\n"
+                "https://t.me/smart_irani1405/184"
+            ),
+            disable_web_page_preview=True,
+        )
+
+    except TelegramError:
+
+        logger.info(
+            "امکان ارسال پیام خصوصی به کاربر %s وجود نداشت.",
+            user_id,
+        )
+
+    return True
 
 
 # ==================================================
@@ -370,33 +524,43 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     register_member(user)
 
+    # ثبت دعوت‌کننده از طریق لینک اختصاصی ربات
     if context.args:
+
         argument = context.args[0]
 
         if argument.startswith("ref_"):
+
             try:
-                inviter_id = int(argument.replace("ref_", "", 1))
+
+                inviter_id = int(
+                    argument.replace("ref_", "", 1)
+                )
 
                 if inviter_id != user.id:
-
-                    membership = await check_channel_membership(
-                        context,
+                    set_pending_inviter(
                         user.id,
+                        inviter_id,
                     )
 
-                    if membership is False:
-                        set_pending_inviter(user.id, inviter_id)
-
-                    elif membership is True:
-                        with get_db() as conn:
-                            conn.execute(
-                                "UPDATE members SET ever_joined = 1 "
-                                "WHERE user_id = ?",
-                                (user.id,),
-                            )
-
             except ValueError:
-                pass
+                logger.warning(
+                    "لینک دعوت نامعتبر برای کاربر %s",
+                    user.id,
+                )
+
+    # بررسی عضویت فعلی
+    membership = await check_channel_membership(
+        context,
+        user.id,
+    )
+
+    if membership is True:
+
+        await complete_membership(
+            context,
+            user.id,
+        )
 
     await update.effective_message.reply_text(
         WELCOME_TEXT,
@@ -425,6 +589,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def start_training(update, context):
 
     query = update.callback_query
+
     await query.answer()
 
     user_id = query.from_user.id
@@ -436,12 +601,16 @@ async def start_training(update, context):
     )
 
     try:
+
         if inviter_id:
+
             channel_link = await get_or_create_invite(
                 context,
                 int(inviter_id),
             )
+
         else:
+
             channel_link = (
                 "https://t.me/"
                 + str(CHANNEL_ID).replace("@", "")
@@ -462,7 +631,10 @@ async def start_training(update, context):
         )
 
     except TelegramError:
-        logger.exception("خطا در ساخت لینک کانال")
+
+        logger.exception(
+            "خطا در ساخت لینک کانال"
+        )
 
         await query.message.reply_text(
             "ساخت لینک دعوت انجام نشد!\n"
@@ -477,6 +649,10 @@ async def start_training(update, context):
 async def send_referral_link(update, context):
 
     user = update.effective_user
+
+    if not user:
+        return
+
     register_member(user)
 
     bot = await context.bot.get_me()
@@ -485,32 +661,9 @@ async def send_referral_link(update, context):
         f"https://t.me/{bot.username}?start=ref_{user.id}"
     )
 
-    share_url = (
-        "https://t.me/share/url?url="
-        + quote(referral_url, safe="")
-        + "&text="
-        + quote(PROMO_TEXT, safe="")
-    )
-
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "📤 اشتراک‌گذاری متن و لینک",
-                url=share_url,
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "🔗 لینک اختصاصی من",
-                url=referral_url,
-            )
-        ],
-    ])
-
+    # فقط یک پیام؛ بدون دکمه اضافه
     await update.effective_message.reply_text(
-        f"🔗 لینک اختصاصی دعوت شما:\n\n{referral_url}\n\n"
-        "با دکمه اشتراک‌گذاری، متن معرفی و لینک شما آماده ارسال می‌شود.",
-        reply_markup=keyboard,
+        f"{PROMO_TEXT}{referral_url}",
         disable_web_page_preview=True,
     )
 
@@ -522,6 +675,7 @@ async def send_referral_link(update, context):
 async def show_stats(update, context):
 
     user_id = update.effective_user.id
+
     count = get_referral_count(user_id)
 
     rewards = count // 50
@@ -547,6 +701,7 @@ async def show_referrals(update, context):
     user_id = update.effective_user.id
 
     with get_db() as conn:
+
         rows = conn.execute("""
             SELECT first_name, username, user_id
             FROM members
@@ -556,9 +711,11 @@ async def show_referrals(update, context):
         """, (user_id,)).fetchall()
 
     if not rows:
+
         await update.effective_message.reply_text(
             "هنوز کسی با لینک شما عضو کانال نشده است."
         )
+
         return
 
     lines = ["👥 دعوت‌شدگان شما:\n"]
@@ -589,6 +746,7 @@ async def show_referrals(update, context):
 async def show_rewards(update, context):
 
     user_id = update.effective_user.id
+
     count = get_referral_count(user_id)
 
     eligible = count // 50
@@ -596,28 +754,43 @@ async def show_rewards(update, context):
     with get_db() as conn:
 
         claims = conn.execute(
-            "SELECT COUNT(*) AS total FROM reward_claims WHERE user_id = ?",
+            """
+            SELECT COUNT(*) AS total
+            FROM reward_claims
+            WHERE user_id = ?
+            """,
             (user_id,),
         ).fetchone()["total"]
 
         pending = conn.execute(
-            "SELECT COUNT(*) AS total FROM reward_claims "
-            "WHERE user_id = ? AND status = 'pending'",
+            """
+            SELECT COUNT(*) AS total
+            FROM reward_claims
+            WHERE user_id = ?
+              AND status = 'pending'
+            """,
             (user_id,),
         ).fetchone()["total"]
 
         paid = conn.execute(
-            "SELECT COUNT(*) AS total FROM reward_claims "
-            "WHERE user_id = ? AND status = 'paid'",
+            """
+            SELECT COUNT(*) AS total
+            FROM reward_claims
+            WHERE user_id = ?
+              AND status = 'paid'
+            """,
             (user_id,),
         ).fetchone()["total"]
 
         missing = max(0, eligible - claims)
 
         for _ in range(missing):
+
             conn.execute(
-                "INSERT INTO reward_claims(user_id, amount, status) "
-                "VALUES (?, 1, 'pending')",
+                """
+                INSERT INTO reward_claims(user_id, amount, status)
+                VALUES (?, 1, 'pending')
+                """,
                 (user_id,),
             )
 
@@ -648,9 +821,11 @@ async def show_rewards(update, context):
 async def admin_panel(update, context):
 
     if update.effective_user.id != ADMIN_ID:
+
         await update.effective_message.reply_text(
             "⛔️ شما اجازه دسترسی ندارید."
         )
+
         return
 
     context.user_data.pop("admin_action", None)
@@ -677,14 +852,16 @@ async def admin_referral_stats(update, context):
         return
 
     with get_db() as conn:
+
         rows = conn.execute("""
-            SELECT
+             SELECT
                 m.user_id,
                 m.first_name,
                 m.username,
                 COUNT(r.user_id) AS total
             FROM members m
-            LEFT JOIN members r ON r.inviter_id = m.user_id
+            LEFT JOIN members r
+                ON r.inviter_id = m.user_id
             GROUP BY m.user_id
             HAVING total > 0
             ORDER BY total DESC
@@ -692,9 +869,11 @@ async def admin_referral_stats(update, context):
         """).fetchall()
 
     if not rows:
+
         await update.effective_message.reply_text(
             "هنوز دعوت موفقی ثبت نشده است."
         )
+
         return
 
     lines = ["📊 آمار دعوت کاربران:\n"]
@@ -748,6 +927,75 @@ async def admin_broadcast_start(update, context):
 # مدیریت پیام‌های ورودی ادمین
 # ==================================================
 
+def retry_seconds(error):
+
+    value = error.retry_after
+
+    if hasattr(value, "total_seconds"):
+        value = value.total_seconds()
+
+    return max(float(value), 1.0)
+
+
+async def broadcast_to_user(
+    context,
+    user_id,
+    source_chat_id,
+    message_id,
+):
+
+    while True:
+
+        try:
+
+            await context.bot.copy_message(
+                chat_id=user_id,
+                from_chat_id=source_chat_id,
+                message_id=message_id,
+            )
+
+            return True
+
+        except RetryAfter as error:
+
+            delay = retry_seconds(error)
+
+            logger.warning(
+                "محدودیت سرعت تلگرام برای کاربر %s؛ انتظار %.2f ثانیه",
+                user_id,
+                delay,
+            )
+
+            await asyncio.sleep(delay)
+
+        except Forbidden:
+
+            logger.warning(
+                "کاربر %s دسترسی ارسال پیام را مسدود کرده است.",
+                user_id,
+            )
+
+            return False
+
+        except TelegramError:
+
+            logger.exception(
+                "خطای تلگرام هنگام ارسال به کاربر %s",
+                user_id,
+            )
+
+            return False
+
+        except Exception:
+
+            logger.exception(
+                "خطای غیرمنتظره هنگام ارسال به کاربر %s",
+                user_id,
+            )
+
+            return False
+
+
 async def admin_input_handler(update, context):
 
     message = update.effective_message
@@ -757,6 +1005,7 @@ async def admin_input_handler(update, context):
         return
 
     action = context.user_data.get("admin_action")
+
     if not action:
         return
 
@@ -775,16 +1024,21 @@ async def admin_input_handler(update, context):
     if action == "details":
 
         try:
+
             target_id = int(message.text.strip())
+
         except (ValueError, AttributeError):
+
             await message.reply_text(
                 "لطفاً فقط شناسه عددی ارسال کن."
             )
+
             raise ApplicationHandlerStop
 
         context.user_data.pop("admin_action", None)
 
         with get_db() as conn:
+
             rows = conn.execute("""
                 SELECT first_name, username, user_id
                 FROM members
@@ -818,7 +1072,9 @@ async def admin_input_handler(update, context):
                     f"{username} | ID: {row['user_id']}"
                 )
 
-            await message.reply_text("\n".join(lines))
+            await message.reply_text(
+                "\n".join(lines)
+            )
 
         raise ApplicationHandlerStop
 
@@ -828,6 +1084,7 @@ async def admin_input_handler(update, context):
         context.user_data.pop("admin_action", None)
 
         with get_db() as conn:
+
             user_ids = [
                 row["user_id"]
                 for row in conn.execute(
@@ -844,35 +1101,19 @@ async def admin_input_handler(update, context):
 
         for user_id in user_ids:
 
-            try:
+            result = await broadcast_to_user(
+                context,
+                user_id,
+                message.chat_id,
+                message.message_id,
+            )
 
-                await context.bot.copy_message(
-                    chat_id=user_id,
-                    from_chat_id=message.chat_id,
-                    message_id=message.message_id,
-                )
-
+            if result:
                 success += 1
-
-            except RetryAfter as error:
-
-                await asyncio.sleep(float(error.retry_after))
-
-                try:
-                    await context.bot.copy_message(
-                        chat_id=user_id,
-                        from_chat_id=message.chat_id,
-                        message_id=message.message_id,
-                    )
-                    success += 1
-
-                except TelegramError:
-                    failed += 1
-
-            except (Forbidden, TelegramError):
+            else:
                 failed += 1
 
-            await asyncio.sleep(0.04)
+            await asyncio.sleep(0.05)
 
         await message.reply_text(
             f"✅ ارسال همگانی تمام شد.\n\n"
@@ -898,15 +1139,19 @@ async def reward_paid(update, context):
         await update.effective_message.reply_text(
             "روش استفاده:\n/reward_paid USER_ID"
         )
+
         return
 
     try:
+
         target_id = int(context.args[0])
+
     except ValueError:
 
         await update.effective_message.reply_text(
             "شناسه کاربر باید عددی باشد."
         )
+
         return
 
     with get_db() as conn:
@@ -914,7 +1159,8 @@ async def reward_paid(update, context):
         row = conn.execute("""
             SELECT id
             FROM reward_claims
-            WHERE user_id = ? AND status = 'pending'
+            WHERE user_id = ?
+              AND status = 'pending'
             ORDER BY id
             LIMIT 1
         """, (target_id,)).fetchone()
@@ -924,6 +1170,7 @@ async def reward_paid(update, context):
             await update.effective_message.reply_text(
                 "درخواست پرداخت در انتظار برای این کاربر پیدا نشد."
             )
+
             return
 
         conn.execute("""
@@ -938,27 +1185,23 @@ async def reward_paid(update, context):
     )
 
     try:
+
         await context.bot.send_message(
             target_id,
             "🎉 پاداش شما توسط مدیریت پرداخت‌شده ثبت شد. ممنون از همراهی شما!"
         )
+
     except TelegramError:
-        pass
+
+        logger.info(
+            "امکان اطلاع‌رسانی پرداخت به کاربر %s وجود نداشت.",
+            target_id,
+        )
 
 
 # ==================================================
 # ردیابی ورود اعضا به کانال
 # ==================================================
-
-def is_member_status(member):
-    if member.status in ("creator", "administrator", "member"):
-        return True
-
-    if member.status == "restricted":
-        return bool(getattr(member, "is_member", False))
-
-    return False
-
 
 async def track_join(update, context):
 
@@ -967,9 +1210,13 @@ async def track_join(update, context):
     if not event:
         return
 
-    # فقط تغییر وضعیت ورود به کانال
-    was_member = is_member_status(event.old_chat_member)
-    is_member = is_member_status(event.new_chat_member)
+    was_member = is_member_status(
+        event.old_chat_member
+    )
+
+    is_member = is_member_status(
+        event.new_chat_member
+    )
 
     if was_member or not is_member:
         return
@@ -979,59 +1226,36 @@ async def track_join(update, context):
     if user.is_bot:
         return
 
-    # مطمئن شو رویداد مربوط به کانال هدف است
-    if str(event.chat.id) != str(CHANNEL_ID):
-        try:
-            target_chat = await context.bot.get_chat(CHANNEL_ID)
-            if event.chat.id != target_chat.id:
-                return
-        except TelegramError:
-            logger.exception("خطا در بررسی کانال رویداد")
+    # بررسی دقیق کانال هدف
+    try:
+
+        target_chat = await context.bot.get_chat(
+            CHANNEL_ID
+        )
+
+        if event.chat.id != target_chat.id:
             return
 
-    register_member(user)
+    except TelegramError:
 
-    existing = get_member(user.id)
+        logger.exception(
+            "خطا در بررسی کانال رویداد عضویت"
+        )
 
-    # جلوگیری از ثبت دوباره عضویت
-    if existing and existing["ever_joined"]:
         return
+
+    register_member(user)
 
     invite_link = None
 
     if event.invite_link:
         invite_link = event.invite_link.invite_link
 
-    inviter_id = find_inviter_by_link(invite_link)
-
-    with get_db() as conn:
-
-        conn.execute("""
-            UPDATE members
-            SET inviter_id = COALESCE(inviter_id, ?),
-                pending_inviter_id = NULL,
-                ever_joined = 1
-            WHERE user_id = ?
-              AND ever_joined = 0
-        """, (inviter_id, user.id))
-
-    try:
-
-        await context.bot.send_message(
-            chat_id=user.id,
-            text=(
-                "🎉 به کانال MAT SMART WORLD خوش اومدی!\n\n"
-                "برای شروع آموزش از لینک زیر استفاده کن:\n"
-                "https://t.me/smart_irani1405/184"
-            ),
-            disable_web_page_preview=True,
-        )
-
-    except TelegramError:
-        logger.info(
-            "امکان ارسال پیام خصوصی به کاربر %s وجود نداشت.",
-            user.id,
-        )
+    await complete_membership(
+        context,
+        user.id,
+        invite_link=invite_link,
+    )
 
 
 # ==================================================
@@ -1116,6 +1340,7 @@ async def referrals_command(update, context):
 
 
 async def error_handler(update, context):
+
     logger.error(
         "خطای پیش‌بینی‌نشده:",
         exc_info=context.error,
@@ -1193,7 +1418,9 @@ def main():
         )
     )
 
-    application.add_error_handler(error_handler)
+    application.add_error_handler(
+        error_handler
+    )
 
     logger.info("ربات در حال اجراست...")
 
@@ -1205,4 +1432,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
