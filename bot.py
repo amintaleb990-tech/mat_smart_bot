@@ -501,6 +501,7 @@ async def complete_membership(
             disable_web_page_preview=True,
         )
 
+    
     except TelegramError:
 
         logger.info(
@@ -508,7 +509,86 @@ async def complete_membership(
             user_id,
         )
 
+    # ==========================================
+    # اطلاع‌رسانی ورود عضو جدید به معرف و مدیر
+    # ==========================================
+
+    if inviter_id:
+
+        joined_member = get_member(user_id)
+        inviter_member = get_member(int(inviter_id))
+
+        if joined_member and inviter_member:
+
+            joined_name = (
+                joined_member["first_name"] or "بدون نام"
+            )
+
+            inviter_name = (
+                inviter_member["first_name"] or "بدون نام"
+            )
+
+            joined_username = (
+                "@" + joined_member["username"]
+                if joined_member["username"]
+                else "ندارد"
+            )
+
+            inviter_username = (
+                "@" + inviter_member["username"]
+                if inviter_member["username"]
+                else "ندارد"
+            )
+
+            # پیام تبریک برای معرف
+            inviter_message = (
+                "🎉 تبریک! یک دعوت موفق داشتی!\n\n"
+                "👤 عضو جدید با لینک اختصاصی تو وارد کانال شد.\n\n"
+                f"📛 نام عضو: {joined_name}\n"
+                f"🆔 آیدی عددی: {user_id}\n"
+                f"🔹 یوزرنیم: {joined_username}\n\n"
+                "💎 این دعوت با موفقیت برای شما ثبت شد.\n"
+                "موفق باشی! 🚀"
+            )
+
+            try:
+                await context.bot.send_message(
+                    chat_id=int(inviter_id),
+                    text=inviter_message,
+                )
+
+            except TelegramError:
+                logger.exception(
+                    "ارسال پیام تبریک به معرف %s ناموفق بود.",
+                    inviter_id,
+                )
+
+            # گزارش ورود عضو جدید برای مدیر اصلی
+            admin_message = (
+                "🔔 ورود عضو جدید با لینک دعوت\n\n"
+                f"👤 نام عضو جدید: {joined_name}\n"
+                f"🆔 آیدی عضو جدید: {user_id}\n"
+                f"🔹 یوزرنیم عضو: {joined_username}\n\n"
+                "━━━━━━━━━━━━━━━━\n\n"
+                f"👥 معرف: {inviter_name}\n"
+                f"🆔 آیدی معرف: {inviter_id}\n"
+                f"🔹 یوزرنیم معرف: {inviter_username}\n\n"
+                "✅ دعوت با موفقیت ثبت شد."
+            )
+
+            try:
+                await context.bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=admin_message,
+                )
+
+            except TelegramError:
+                logger.exception(
+                    "ارسال گزارش ورود به مدیر ناموفق بود."
+                )
+
     return True
+
 
 
 # ==================================================
